@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Dados e modelos pesados (evita travar o GitHub)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+models/*.joblib
+
+# Jupyter, VS Code e Windows
+.ipynb_checkpoints/
+.vscode/
+Thumbs.db
+desktop.ini
