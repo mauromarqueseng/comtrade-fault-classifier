@@ -1,8 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+import re
 import numpy as np
 import pandas as pd
 from comtrade import Comtrade
+
+CANAIS_PADRAO = ("VA", "VB", "VC", "IA", "IB", "IC")
 
 
 @dataclass
@@ -13,25 +16,175 @@ class Oscilografia:
     fs: float
     freq: float
     sinais: dict[str, np.ndarray]
+    unidades: dict[str, str] = field(default_factory=dict)
+    fases: dict[str, str] = field(default_factory=dict)
 
 
 def carregar_comtrade(caminho_cfg: str | Path) -> Oscilografia:
-    """Lê um arquivo COMTRADE (.cfg + .dat) e organiza os 6 canais por nome."""
+    """Lê um arquivo COMTRADE (.cfg + .dat) preservando nomes, unidades e fases reais."""
     rec = Comtrade()
     rec.load(str(caminho_cfg))
 
     tempo = np.asarray(rec.time, dtype=float)
-    dt = float(np.median(np.diff(tempo)))
-    fs = float(round(1.0 / dt))
-    freq = float(rec.frequency)
+    dt = float(np.median(np.diff(tempo))) if len(tempo) > 1 else 0.0
+    if dt > 0:
+        fs = float(round(1.0 / dt))
+    else:
+        fs = float(rec.cfg.sample_rates[0][0]) if rec.cfg.sample_rates else 3840.0
 
-    # Mapeia cada canal pelo nome (ex: 'VA', 'IA') para não depender da ordem fixa
-    sinais = {
-        nome.strip().upper(): np.asarray(rec.analog[idx], dtype=float)
-        for idx, nome in enumerate(rec.analog_channel_ids)
+    freq = float(rec.frequency) if rec.frequency else 60.0
+
+    # Extrai metadados opcionais (unidade e fase) do cabeçalho .cfg
+    canais_cfg = getattr(rec.cfg, "analog_channels", [])
+    sinais: dict[str, np.ndarray] = {}
+    unidades: dict[str, str] = {}
+    fases: dict[str, str] = {}
+
+    for idx, nome_bruto in enumerate(rec.analog_channel_ids):
+        nome = nome_bruto.strip().upper() or f"CH_{idx + 1}"
+        # Evita sobrescrever se o relé repetir o mesmo nome em dois canais
+        if nome in sinais:
+            nome = f"{nome}_{idx + 1}"
+
+        sinais[nome] = np.asarray(rec.analog[idx], dtype=float)
+        if idx < len(canais_cfg):
+            unidades[nome] = str(getattr(canais_cfg[idx], "uu", "") or "").strip()
+            fases[nome] = str(getattr(canais_cfg[idx], "ph", "") or "").strip().upper()
+        else:
+            unidades[nome] = ""
+            fases[nome] = ""
+
+    return Oscilografia(
+        tempo=tempo,
+        fs=fs,
+        freq=freq,
+        sinais=sinais,
+        unidades=unidades,
+        fases=fases,
+    )
+
+
+def sugerir_mapeamento_canais(osc: Oscilografia) -> dict[str, str | None]:
+    """
+    Tenta mapear automaticamente os canais reais do arquivo COMTRADE para
+    VA, VB, VC, IA, IB, IC usando nomes típicos de IEDs e metadados do .cfg.
+    """
+    nomes = list(osc.sinais.keys())
+    usados: set[str] = set()
+    mapa: dict[str, str | None] = {alvo: None for alvo in CANAIS_PADRAO}
+
+    padroes = {
+        "VA": [
+            r"^V[_-]?A\b",
+            r"^U[_-]?A\b",
+            r"^V[_-]?R\b",
+            r"^V[_-]?L1\b",
+            r"^U[_-]?L1\b",
+            r"^V[_-]?AN\b",
+        ],
+        "VB": [
+            r"^V[_-]?B\b",
+            r"^U[_-]?B\b",
+            r"^V[_-]?S\b",
+            r"^V[_-]?L2\b",
+            r"^U[_-]?L2\b",
+            r"^V[_-]?BN\b",
+        ],
+        "VC": [
+            r"^V[_-]?C\b",
+            r"^U[_-]?C\b",
+            r"^V[_-]?T\b",
+            r"^V[_-]?L3\b",
+            r"^U[_-]?L3\b",
+            r"^V[_-]?CN\b",
+        ],
+        "IA": [r"^I[_-]?A\b", r"^I[_-]?R\b", r"^I[_-]?L1\b"],
+        "IB": [r"^I[_-]?B\b", r"^I[_-]?S\b", r"^I[_-]?L2\b"],
+        "IC": [r"^I[_-]?C\b", r"^I[_-]?T\b", r"^I[_-]?L3\b"],
+    }
+    fases_equiv = {
+        "A": {"A", "R", "1", "L1"},
+        "B": {"B", "S", "2", "L2"},
+        "C": {"C", "T", "3", "L3"},
     }
 
-    return Oscilografia(tempo=tempo, fs=fs, freq=freq, sinais=sinais)
+    # 1ª tentativa: correspondência exata (ex: 'IA', 'VA')
+    for alvo in CANAIS_PADRAO:
+        if alvo in nomes:
+            mapa[alvo] = alvo
+            usados.add(alvo)
+
+    # 2ª tentativa: padrões comuns de nomes de relés (ex: 'IA_LT1', 'I_A', 'VAN', 'UL1')
+    for alvo in CANAIS_PADRAO:
+        if mapa[alvo] is not None:
+            continue
+        for nome in nomes:
+            if nome in usados:
+                continue
+            if any(re.search(p, nome) for p in padroes[alvo]):
+                mapa[alvo] = nome
+                usados.add(nome)
+                break
+
+    # 3ª tentativa: metadados do .cfg (unidade V/kV ou A/kA + campo de fase)
+    for alvo in CANAIS_PADRAO:
+        if mapa[alvo] is not None:
+            continue
+        eh_tensao = alvo.startswith("V")
+        fase_alvo = alvo[1]
+        for nome in nomes:
+            if nome in usados:
+                continue
+            un = osc.unidades.get(nome, "").lower()
+            ph = osc.fases.get(nome, "")
+            un_ok = (un in ("v", "kv")) if eh_tensao else (un in ("a", "ka"))
+            if un_ok and ph in fases_equiv[fase_alvo]:
+                mapa[alvo] = nome
+                usados.add(nome)
+                break
+
+    return mapa
+
+
+def padronizar_canais(osc: Oscilografia, mapa: dict[str, str]) -> Oscilografia:
+    """
+    Cria uma Oscilografia padronizada com chaves VA..IC e ajusta unidades
+    automaticamente para kV e A quando o .cfg informar V ou kA.
+    """
+    novos_sinais: dict[str, np.ndarray] = {}
+    novas_unidades: dict[str, str] = {}
+    novas_fases: dict[str, str] = {}
+
+    for alvo in CANAIS_PADRAO:
+        origem = mapa.get(alvo)
+        if not origem or origem not in osc.sinais:
+            raise KeyError(f"Canal obrigatório '{alvo}' não foi mapeado.")
+
+        valores = osc.sinais[origem].copy()
+        un = osc.unidades.get(origem, "").strip().lower()
+
+        # Padroniza unidades para a escala usada no treino (kV e A)
+        if alvo.startswith("V") and un == "v":
+            valores = valores / 1000.0
+            un_final = "kV"
+        elif alvo.startswith("I") and un == "ka":
+            valores = valores * 1000.0
+            un_final = "A"
+        else:
+            un_final = osc.unidades.get(origem, "")
+
+        novos_sinais[alvo] = valores
+        novas_unidades[alvo] = un_final
+        novas_fases[alvo] = alvo[1]
+
+    return Oscilografia(
+        tempo=osc.tempo,
+        fs=osc.fs,
+        freq=osc.freq,
+        sinais=novos_sinais,
+        unidades=novas_unidades,
+        fases=novas_fases,
+    )
 
 
 def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
@@ -39,10 +192,16 @@ def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
     Detecta o início do distúrbio usando corrente sobreposta (Delta I = i[n] - i[n-N])
     e recorta janelas fixas de pré-falta e pós-falta.
     """
-    n_ciclo = int(round(osc.fs / osc.freq))  # 64 amostras por ciclo (60 Hz)
-    n_janela = ciclos_janela * n_ciclo  # 128 amostras (2 ciclos)
+    n_ciclo = max(int(round(osc.fs / osc.freq)), 4)  # ex: 64 amostras/ciclo em 3840 Hz
+    n_janela = ciclos_janela * n_ciclo  # 2 ciclos
     n_total = len(osc.tempo)
-    meio_ciclo = n_ciclo // 2  # 32 amostras
+    meio_ciclo = max(n_ciclo // 2, 1)
+
+    if n_total < n_janela + n_ciclo:
+        raise ValueError(
+            f"Oscilografia muito curta ({n_total} amostras). "
+            f"Necessário ao menos {n_janela + n_ciclo} amostras (~{ciclos_janela + 1} ciclos)."
+        )
 
     # 1. Corrente sobreposta (cancela regime permanente e isola a mudança da falta)
     di_a = osc.sinais["IA"][n_ciclo:] - osc.sinais["IA"][:-n_ciclo]
@@ -50,13 +209,23 @@ def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
     di_c = osc.sinais["IC"][n_ciclo:] - osc.sinais["IC"][:-n_ciclo]
     delta_mag2 = di_a**2 + di_b**2 + di_c**2
 
-    # 2. RMS móvel em janela deslizante de meio ciclo (suaviza ruído pontual)
+    # 2. RMS móvel em janela deslizante de meio ciclo
     kernel = np.ones(meio_ciclo) / meio_ciclo
     delta_rms = np.sqrt(np.maximum(np.convolve(delta_mag2, kernel, mode="valid"), 0.0))
 
-    # 3. Calibra o nível de ruído usando o próprio período pré-falta (ciclo 1 ao 2)
+    # 3. Calibra limiar de ruído (se adapta também a correntes secundárias de 1 A / 5 A)
+    i_pre_rms = float(
+        np.sqrt(
+            np.mean(
+                osc.sinais["IA"][:n_ciclo] ** 2
+                + osc.sinais["IB"][:n_ciclo] ** 2
+                + osc.sinais["IC"][:n_ciclo] ** 2
+            )
+        )
+    )
     ruido_base = float(np.mean(delta_rms[:meio_ciclo]))
-    limiar = max(1.9 * ruido_base, 15.0)
+    piso_limiar = min(15.0, 0.15 * max(i_pre_rms, 1e-3))
+    limiar = max(1.9 * ruido_base, piso_limiar)
 
     # 4. Procura o primeiro instante após o ciclo 2 em que Delta I cruza o limiar
     cruzamentos = np.where(delta_rms[meio_ciclo:] > limiar)[0]
@@ -64,19 +233,16 @@ def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
     if len(cruzamentos) > 0:
         falta_detectada = True
         j_det = int(cruzamentos[0] + meio_ciclo)
-        # Converte o índice da janela deslizante de volta para o índice original
         idx_det = n_ciclo + j_det + meio_ciclo - 1
         t_det_ms = float(osc.tempo[idx_det] * 1000.0)
-        # Avança 1/4 de ciclo após o gatilho para garantir a janela 100% dentro da falta
         idx_pos_inicio = min(idx_det + (n_ciclo // 4), n_total - n_janela)
     else:
         falta_detectada = False
         idx_det = None
         t_det_ms = None
-        # Sem distúrbio: usa janela padrão a partir do ciclo 6
         idx_pos_inicio = min(6 * n_ciclo, n_total - n_janela)
 
-    # 5. Recorta os 6 canais nas duas janelas (sempre com 128 amostras cada)
+    # 5. Recorta os 6 canais nas duas janelas
     pre = {canal: valores[:n_janela] for canal, valores in osc.sinais.items()}
     pos = {
         canal: valores[idx_pos_inicio : idx_pos_inicio + n_janela]
@@ -96,7 +262,6 @@ def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
 
 
 if __name__ == "__main__":
-    # Validação automática nas 500 oscilografias geradas na Fase 2
     df_meta = pd.read_csv("data/raw/metadata.csv")
     resultados = []
 

@@ -14,7 +14,14 @@ if str(RAIZ) not in sys.path:
     sys.path.insert(0, str(RAIZ))
 
 from src.features import extrair_features_evento
-from src.preprocessing import Oscilografia, carregar_comtrade, detectar_e_janelar
+from src.preprocessing import (
+    CANAIS_PADRAO,
+    Oscilografia,
+    carregar_comtrade,
+    detectar_e_janelar,
+    padronizar_canais,
+    sugerir_mapeamento_canais,
+)
 
 CAMINHO_MODELO = RAIZ / "models" / "classificador_faltas.joblib"
 PASTA_RAW = RAIZ / "data" / "raw"
@@ -45,7 +52,6 @@ def plotar_oscilografia(osc: Oscilografia, janelas: dict):
     tempo_ms = osc.tempo * 1000.0
     dur_janela_ms = (len(janelas["pre"]["IA"]) / osc.fs) * 1000.0
 
-    # Calcula início da janela pós-falta para sombrear exatamente o trecho analisado
     if janelas["falta_detectada"] and janelas["idx_det"] is not None:
         idx_pos = min(
             janelas["idx_det"] + (janelas["n_ciclo"] // 4),
@@ -95,12 +101,14 @@ def plotar_oscilografia(osc: Oscilografia, janelas: dict):
             )
         ax.grid(True, alpha=0.3)
 
-    ax1.set_title("Oscilografia 138 kV — Formas de Onda e Janelas de Análise")
-    ax1.set_ylabel("Tensão (kV)")
+    un_v = osc.unidades.get("VA") or "kV"
+    un_i = osc.unidades.get("IA") or "A"
+    ax1.set_title("Oscilografia — Formas de Onda e Janelas de Análise")
+    ax1.set_ylabel(f"Tensão ({un_v})")
     ax1.legend(loc="upper right", ncol=3, fontsize=8)
 
     ax2.set_xlabel("Tempo (ms)")
-    ax2.set_ylabel("Corrente (A)")
+    ax2.set_ylabel(f"Corrente ({un_i})")
     ax2.legend(loc="upper right", ncol=3, fontsize=8)
 
     plt.tight_layout()
@@ -132,7 +140,7 @@ def main():
         ["Usar exemplo da base gerada", "Fazer upload (.cfg + .dat)"],
     )
 
-    osc = None
+    osc_bruta = None
     nome_origem = ""
 
     if modo == "Usar exemplo da base gerada":
@@ -143,11 +151,9 @@ def main():
             )
             st.stop()
 
-        # Agrupa 1 exemplo fácil por classe ou permite navegar em qualquer um dos 500
         opcoes = [arq.stem for arq in arquivos_cfg]
         escolhido = st.sidebar.selectbox("Selecione o evento:", opcoes, index=0)
-        caminho_cfg = PASTA_RAW / f"{escolhido}.cfg"
-        osc = carregar_comtrade(caminho_cfg)
+        osc_bruta = carregar_comtrade(PASTA_RAW / f"{escolhido}.cfg")
         nome_origem = escolhido
     else:
         up_cfg = st.sidebar.file_uploader(
@@ -155,24 +161,69 @@ def main():
         )
         up_dat = st.sidebar.file_uploader("Arquivo de dados (.dat)", type=["dat"])
         if up_cfg is not None and up_dat is not None:
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                cfg_tmp = Path(tmp_dir) / "evento.cfg"
-                dat_tmp = Path(tmp_dir) / "evento.dat"
-                cfg_tmp.write_bytes(up_cfg.getvalue())
-                dat_tmp.write_bytes(up_dat.getvalue())
-                osc = carregar_comtrade(cfg_tmp)
-                nome_origem = up_cfg.name
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    cfg_tmp = Path(tmp_dir) / "evento.cfg"
+                    dat_tmp = Path(tmp_dir) / "evento.dat"
+                    cfg_tmp.write_bytes(up_cfg.getvalue())
+                    dat_tmp.write_bytes(up_dat.getvalue())
+                    osc_bruta = carregar_comtrade(cfg_tmp)
+                    nome_origem = up_cfg.name
+            except Exception as erro:
+                st.error(f"Não foi possível ler o arquivo COMTRADE: {erro}")
+                st.stop()
         else:
             st.info(
                 "Envie os dois arquivos do par COMTRADE (`.cfg` e `.dat`) na barra lateral."
             )
             st.stop()
 
-    # --- Execução do Pipeline de Diagnóstico ---
-    janelas = detectar_e_janelar(osc)
-    feats = extrair_features_evento(janelas)
-    X_novo = pd.DataFrame([feats])[feature_cols]
+    # --- Mapeamento de Canais (suporta qualquer padrão de relé/IED) ---
+    sugestao = sugerir_mapeamento_canais(osc_bruta)
+    canais_disponiveis = list(osc_bruta.sinais.keys())
+    faltando_auto = any(sugestao[c] is None for c in CANAIS_PADRAO)
 
+    mapa_escolhido: dict[str, str] = {}
+    with st.sidebar.expander(
+        "Mapeamento de Canais do Relé",
+        expanded=(modo != "Usar exemplo da base gerada" or faltando_auto),
+    ):
+        st.caption(
+            f"Detectados {len(canais_disponiveis)} canais analógicos "
+            f"({osc_bruta.fs:.0f} Hz | {osc_bruta.freq:.0f} Hz)."
+        )
+        opcoes_select = ["(Selecione...)"] + canais_disponiveis
+        for alvo in CANAIS_PADRAO:
+            sug = sugestao[alvo]
+            idx_inicial = opcoes_select.index(sug) if sug in opcoes_select else 0
+            escolha = st.selectbox(
+                f"Canal {alvo}:",
+                options=opcoes_select,
+                index=idx_inicial,
+                key=f"map_{nome_origem}_{alvo}",
+            )
+            if escolha != "(Selecione...)":
+                mapa_escolhido[alvo] = escolha
+
+    if len(mapa_escolhido) < len(CANAIS_PADRAO):
+        st.warning(
+            "Alguns canais não têm o nome padrão (`VA, VB, VC, IA, IB, IC`). "
+            "Associe os 6 canais em **Mapeamento de Canais do Relé** na barra lateral esquerda."
+        )
+        st.write("**Canais encontrados no seu arquivo `.cfg`:**", canais_disponiveis)
+        st.stop()
+
+    osc = padronizar_canais(osc_bruta, mapa_escolhido)
+
+    # --- Execução do Pipeline de Diagnóstico ---
+    try:
+        janelas = detectar_e_janelar(osc)
+        feats = extrair_features_evento(janelas)
+    except Exception as erro:
+        st.error(f"Erro ao processar os sinais da oscilografia: {erro}")
+        st.stop()
+
+    X_novo = pd.DataFrame([feats])[feature_cols]
     probas = modelo.predict_proba(X_novo)[0]
     idx_pred = int(np.argmax(probas))
     classe_pred = le.inverse_transform([idx_pred])[0]
@@ -189,7 +240,7 @@ def main():
         else "Sem distúrbio"
     )
     col3.metric("Gatilho (ΔI)", gatilho_txt)
-    col4.metric("Modelo Ativo", artefato["nome_modelo"])
+    col4.metric("Amostragem", f"{osc.fs:.0f} Hz")
 
     st.divider()
 
@@ -219,7 +270,6 @@ def main():
             f"- **Energia Wavelet cD1:** `{feats['wav_d1_energy_ratio_max']:.1f}x`"
         )
 
-    # --- Tabela Completa das 23 Features ---
     with st.expander("Ver todas as 23 features elétricas extraídas"):
         df_feats = pd.DataFrame(
             {
