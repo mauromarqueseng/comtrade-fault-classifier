@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import tempfile
 import numpy as np
 import pandas as pd
 from comtrade import Comtrade
@@ -20,10 +21,109 @@ class Oscilografia:
     fases: dict[str, str] = field(default_factory=dict)
 
 
+def _limpar_linha_dois_campos(linha: str) -> str:
+    """Normaliza linhas do .cfg que exigem exatamente 2 valores separados por vírgula."""
+    limpa = linha.strip().rstrip(",").strip()
+    partes = [p.strip() for p in limpa.split(",")]
+    if len(partes) == 2:
+        return f"{partes[0]},{partes[1]}"
+    # Vírgula decimal no horário (ex: 01/01/2025,12:00:00,123456)
+    if len(partes) == 3 and ":" in partes[1]:
+        return f"{partes[0]},{partes[1]}.{partes[2]}"
+    # Vírgula decimal na taxa de amostragem (ex: 3840,00,768)
+    if len(partes) == 3 and all(p.isdigit() for p in partes):
+        return f"{partes[0]}.{partes[1]},{partes[2]}"
+    # Fallback: mantém apenas os 2 primeiros campos
+    if len(partes) > 2:
+        return f"{partes[0]},{partes[1]}"
+    return limpa
+
+
+def _sanitizar_cfg_texto(texto: str) -> str:
+    """Corrige inconsistências comuns de fabricantes em arquivos .cfg antes do parse."""
+    linhas = [ln.strip() for ln in texto.lstrip("\ufeff").splitlines() if ln.strip()]
+    if len(linhas) < 8:
+        return "\n".join(linhas) + "\n"
+
+    # Linha 0: station_name, rec_dev_id[, rev_year] (remove vírgulas extras no nome)
+    p0 = [p.strip() for p in linhas[0].rstrip(",").split(",")]
+    if len(p0) > 3:
+        linhas[0] = f"{' '.join(p0[:-2])},{p0[-2]},{p0[-1]}"
+    else:
+        linhas[0] = ",".join(p0)
+
+    # Linha 1: TT, ##A, ##D
+    linhas[1] = linhas[1].rstrip(",")
+    try:
+        total_canais = int(linhas[1].split(",")[0].strip())
+    except ValueError:
+        return "\n".join(linhas) + "\n"
+
+    idx = 2 + total_canais
+    if idx + 1 >= len(linhas):
+        return "\n".join(linhas) + "\n"
+
+    # Frequência da rede (ex: 60,0 -> 60.0) e quantidade de taxas (nrates)
+    linhas[idx] = linhas[idx].rstrip(",").replace(",", ".")
+    linhas[idx + 1] = linhas[idx + 1].rstrip(",")
+    try:
+        nrates = int(float(linhas[idx + 1].split(",")[0].strip()))
+    except ValueError:
+        nrates = 1
+    qtd_taxas = max(nrates, 1)
+
+    # Linhas de taxa de amostragem (samp, endsamp)
+    for k in range(qtd_taxas):
+        pos_taxa = idx + 2 + k
+        if pos_taxa < len(linhas):
+            linhas[pos_taxa] = _limpar_linha_dois_campos(linhas[pos_taxa])
+
+    # Linhas de data/hora de início e gatilho
+    idx_ts = idx + 2 + qtd_taxas
+    for offset in (0, 1):
+        if idx_ts + offset < len(linhas):
+            linhas[idx_ts + offset] = _limpar_linha_dois_campos(linhas[idx_ts + offset])
+
+    # Tipo de arquivo (ASCII / BINARY / etc.) e multiplicador de tempo
+    if idx_ts + 2 < len(linhas):
+        linhas[idx_ts + 2] = linhas[idx_ts + 2].rstrip(",").strip()
+    if idx_ts + 3 < len(linhas):
+        linhas[idx_ts + 3] = linhas[idx_ts + 3].rstrip(",").replace(",", ".")
+
+    # Linhas extras do padrão COMTRADE 2013 (time_code/local_code e tmq_code/leapsec)
+    for offset in (4, 5):
+        if idx_ts + offset < len(linhas):
+            linhas[idx_ts + offset] = _limpar_linha_dois_campos(linhas[idx_ts + offset])
+
+    return "\n".join(linhas) + "\n"
+
+
 def carregar_comtrade(caminho_cfg: str | Path) -> Oscilografia:
-    """Lê um arquivo COMTRADE (.cfg + .dat) preservando nomes, unidades e fases reais."""
+    """Lê um arquivo COMTRADE (.cfg + .dat) com fallback automático para .cfg fora do padrão."""
+    cfg_path = Path(caminho_cfg)
+    dat_path = cfg_path.with_suffix(".dat")
+    if not dat_path.exists():
+        dat_alt = cfg_path.with_suffix(".DAT")
+        if dat_alt.exists():
+            dat_path = dat_alt
+    dat_arg = str(dat_path) if dat_path.exists() else None
+
     rec = Comtrade()
-    rec.load(str(caminho_cfg))
+    try:
+        rec.load(str(cfg_path), dat_arg)
+    except Exception:
+        # Tenta novamente após sanitizar o cabeçalho .cfg em memória
+        try:
+            texto_bruto = cfg_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            texto_bruto = cfg_path.read_text(encoding="latin-1")
+
+        texto_limpo = _sanitizar_cfg_texto(texto_bruto)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_limpo = Path(tmp_dir) / cfg_path.name
+            cfg_limpo.write_text(texto_limpo, encoding="utf-8")
+            rec = Comtrade()
+            rec.load(str(cfg_limpo), dat_arg)
 
     tempo = np.asarray(rec.time, dtype=float)
     dt = float(np.median(np.diff(tempo))) if len(tempo) > 1 else 0.0
@@ -34,7 +134,6 @@ def carregar_comtrade(caminho_cfg: str | Path) -> Oscilografia:
 
     freq = float(rec.frequency) if rec.frequency else 60.0
 
-    # Extrai metadados opcionais (unidade e fase) do cabeçalho .cfg
     canais_cfg = getattr(rec.cfg, "analog_channels", [])
     sinais: dict[str, np.ndarray] = {}
     unidades: dict[str, str] = {}
@@ -42,7 +141,6 @@ def carregar_comtrade(caminho_cfg: str | Path) -> Oscilografia:
 
     for idx, nome_bruto in enumerate(rec.analog_channel_ids):
         nome = nome_bruto.strip().upper() or f"CH_{idx + 1}"
-        # Evita sobrescrever se o relé repetir o mesmo nome em dois canais
         if nome in sinais:
             nome = f"{nome}_{idx + 1}"
 
@@ -108,13 +206,11 @@ def sugerir_mapeamento_canais(osc: Oscilografia) -> dict[str, str | None]:
         "C": {"C", "T", "3", "L3"},
     }
 
-    # 1ª tentativa: correspondência exata (ex: 'IA', 'VA')
     for alvo in CANAIS_PADRAO:
         if alvo in nomes:
             mapa[alvo] = alvo
             usados.add(alvo)
 
-    # 2ª tentativa: padrões comuns de nomes de relés (ex: 'IA_LT1', 'I_A', 'VAN', 'UL1')
     for alvo in CANAIS_PADRAO:
         if mapa[alvo] is not None:
             continue
@@ -126,7 +222,6 @@ def sugerir_mapeamento_canais(osc: Oscilografia) -> dict[str, str | None]:
                 usados.add(nome)
                 break
 
-    # 3ª tentativa: metadados do .cfg (unidade V/kV ou A/kA + campo de fase)
     for alvo in CANAIS_PADRAO:
         if mapa[alvo] is not None:
             continue
@@ -163,7 +258,6 @@ def padronizar_canais(osc: Oscilografia, mapa: dict[str, str]) -> Oscilografia:
         valores = osc.sinais[origem].copy()
         un = osc.unidades.get(origem, "").strip().lower()
 
-        # Padroniza unidades para a escala usada no treino (kV e A)
         if alvo.startswith("V") and un == "v":
             valores = valores / 1000.0
             un_final = "kV"
@@ -192,8 +286,8 @@ def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
     Detecta o início do distúrbio usando corrente sobreposta (Delta I = i[n] - i[n-N])
     e recorta janelas fixas de pré-falta e pós-falta.
     """
-    n_ciclo = max(int(round(osc.fs / osc.freq)), 4)  # ex: 64 amostras/ciclo em 3840 Hz
-    n_janela = ciclos_janela * n_ciclo  # 2 ciclos
+    n_ciclo = max(int(round(osc.fs / osc.freq)), 4)
+    n_janela = ciclos_janela * n_ciclo
     n_total = len(osc.tempo)
     meio_ciclo = max(n_ciclo // 2, 1)
 
@@ -203,17 +297,14 @@ def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
             f"Necessário ao menos {n_janela + n_ciclo} amostras (~{ciclos_janela + 1} ciclos)."
         )
 
-    # 1. Corrente sobreposta (cancela regime permanente e isola a mudança da falta)
     di_a = osc.sinais["IA"][n_ciclo:] - osc.sinais["IA"][:-n_ciclo]
     di_b = osc.sinais["IB"][n_ciclo:] - osc.sinais["IB"][:-n_ciclo]
     di_c = osc.sinais["IC"][n_ciclo:] - osc.sinais["IC"][:-n_ciclo]
     delta_mag2 = di_a**2 + di_b**2 + di_c**2
 
-    # 2. RMS móvel em janela deslizante de meio ciclo
     kernel = np.ones(meio_ciclo) / meio_ciclo
     delta_rms = np.sqrt(np.maximum(np.convolve(delta_mag2, kernel, mode="valid"), 0.0))
 
-    # 3. Calibra limiar de ruído (se adapta também a correntes secundárias de 1 A / 5 A)
     i_pre_rms = float(
         np.sqrt(
             np.mean(
@@ -227,7 +318,6 @@ def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
     piso_limiar = min(15.0, 0.15 * max(i_pre_rms, 1e-3))
     limiar = max(1.9 * ruido_base, piso_limiar)
 
-    # 4. Procura o primeiro instante após o ciclo 2 em que Delta I cruza o limiar
     cruzamentos = np.where(delta_rms[meio_ciclo:] > limiar)[0]
 
     if len(cruzamentos) > 0:
@@ -242,7 +332,6 @@ def detectar_e_janelar(osc: Oscilografia, ciclos_janela: int = 2) -> dict:
         t_det_ms = None
         idx_pos_inicio = min(6 * n_ciclo, n_total - n_janela)
 
-    # 5. Recorta os 6 canais nas duas janelas
     pre = {canal: valores[:n_janela] for canal, valores in osc.sinais.items()}
     pos = {
         canal: valores[idx_pos_inicio : idx_pos_inicio + n_janela]
